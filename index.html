@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neve caindo</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    min-height: 100vh; background: #05070b; color: #eef2f8;
+    font: 18px/1.5 "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  }
+  /* Camadas do efeito: brilho e flocos atrás do conteúdo, neve acumulada na frente */
+  .neve-camada { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .neve-fundo { z-index: 0; }
+  .neve-frente { z-index: 2; }
+  main { position: relative; z-index: 1; max-width: 1040px; margin: 0 auto; padding: 14vh 24px 96px; }
+  h1 { color: #ccd4e2; font-size: clamp(44px, 9vw, 104px); line-height: 1.12; font-weight: 700; letter-spacing: -.02em; max-width: 9em; }
+  .intro { margin: 28px 0 72px; max-width: 34em; color: #b4bfd0; }
+  .cartoes { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 28px; }
+  .cartao { min-height: 210px; padding: 28px; border-radius: 6px; background: #14202f; border: 1px solid #2b3b50; }
+  .cartao h2 { font-size: 26px; line-height: 1.25; margin-bottom: 10px; }
+  .cartao p { color: #b4bfd0; }
+  code { font-size: .9em; color: #cfe0ff; }
+</style>
+</head>
+<body>
+<main>
+  <h1 data-neve="texto">A neve pousa nas letras</h1>
+  <p class="intro">A página começa limpa e a neve se acumula com o tempo. Passe o mouse sobre ela para espalhar, ou faça círculos no ar para mexer os flocos.</p>
+  <div class="cartoes">
+    <section class="cartao" data-neve="caixa">
+      <h2>Em textos</h2>
+      <p>Use <code>data-neve="texto"</code> para acumular no contorno de cada letra.</p>
+    </section>
+    <section class="cartao" data-neve="caixa">
+      <h2>Em caixas</h2>
+      <p>Use <code>data-neve="caixa"</code> para acumular na borda de cima do elemento.</p>
+    </section>
+  </div>
+</main>
+
+<script>
+(() => {
+  // ---------- Ajustes ----------
+  const CONFIG = {
+    densidade: 0.0011,     // flocos por pixel² da tela
+    velocidade: 1,         // 1 = queda calma
+    vento: 0,              // deslocamento lateral, px/s
+    balanco: 7,            // flutuação lateral lenta, px/s
+    alturaTexto: 6,        // altura máxima da neve nas letras, px
+    alturaCaixa: 7,        // altura máxima da neve nas caixas, px
+    acumulo: 1,            // 2 = enche duas vezes mais rápido
+    forcaMouse: 1,         // quanto o ar mexido pelo mouse arrasta os flocos
+    raioMouse: 0.1,        // área de ar que o mouse empurra (fração da altura da tela)
+    redemoinho: 2.5,       // força dos giros que ficam no ar depois do mouse
+    calmaria: 1.4,         // segundos para o ar se acalmar
+    raioEspalhar: 10,      // "vassoura" do mouse sobre a neve acumulada, px
+    lancamento: 0.3,       // parte da velocidade do mouse passada à neve espalhada
+    tempoLancamento: 1.2,  // segundos em que a neve recém-espalhada ignora o ar
+    brilho: true           // luzes suaves ao fundo
+  };
+
+  // Profundidades, da mais próxima (grande e desfocada) às que pousam.
+  // queda: alturas de tela por segundo; ar: quanto o floco acompanha o ar
+  const CAMADAS = [
+    { parte: 0.03, r: 10,  borda: 1,   a: 0.10, queda: 0.075, ar: 0.24, pousa: false },
+    { parte: 0.50, r: 0.8, borda: 0.4, a: 0.42, queda: 0.026, ar: 0.09, pousa: false },
+    { parte: 0.33, r: 1.4, borda: 0.4, a: 0.62, queda: 0.045, ar: 0.15, pousa: true },
+    { parte: 0.14, r: 2.3, borda: 0.5, a: 0.62, queda: 0.064, ar: 0.22, pousa: true }
+  ];
+  const RESPOSTA = 0.4;    // segundos para um floco se ajustar ao ar em volta: é a sua inércia
+
+  const parado = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const novaCamada = classe => {
+    const c = document.createElement('canvas');
+    c.className = 'neve-camada ' + classe;
+    c.setAttribute('aria-hidden', 'true');
+    document.body.prepend(c);
+    return c;
+  };
+  const cNeve = novaCamada('neve-fundo'), cBrilho = novaCamada('neve-fundo'), cBanco = novaCamada('neve-frente');
+  const gNeve = cNeve.getContext('2d'), gBrilho = cBrilho.getContext('2d'), gBanco = cBanco.getContext('2d');
+
+  let L = 0, A = 0, dpr = 1, flocos = [], trechos = [], soltos = [];
+  const mouse = { ativo: false, x: 0, y: 0, ax: 0, ay: 0 };
+  const sorteio = (a, b) => a + Math.random() * (b - a);
+
+  // ---------- Flocos ----------
+  function novoFloco(y, n) {
+    if (n === undefined) {
+      let k = Math.random(); n = 0;
+      while (n < CAMADAS.length - 1 && (k -= CAMADAS[n].parte) > 0) n++;
+    }
+    const c = CAMADAS[n], queda = c.queda * sorteio(0.8, 1.2) * A * CONFIG.velocidade;
+    return { x: sorteio(0, L), y, n, queda, vx: 0, vy: queda, fase: sorteio(0, 6.28), giro: sorteio(0.6, 1.6), idade: Infinity };
+  }
+  // Um desenho pronto por profundidade; na tela só se copia a imagem
+  function criarImagens() {
+    for (const c of CAMADAS) {
+      const m = Math.ceil(c.r + 1), i = document.createElement('canvas');
+      i.width = i.height = m * 2 * dpr;
+      const g = i.getContext('2d'); g.scale(dpr, dpr);
+      const d = g.createRadialGradient(m, m, 0, m, m, c.r);
+      d.addColorStop(0, `rgba(236,243,255,${c.a})`); d.addColorStop(1 - c.borda, `rgba(236,243,255,${c.a})`);
+      d.addColorStop(1, 'rgba(236,243,255,0)');
+      g.fillStyle = d; g.fillRect(0, 0, m * 2, m * 2);
+      c.img = i; c.m = m;
+    }
+  }
+
+  // ---------- Ar: um fluido em grade grossa, empurrado pelo mouse ----------
+  const ar = {
+    lin: 28, col: 0, cel: 1, ativo: false,
+    montar() {
+      this.cel = A / this.lin; this.col = Math.ceil(L / this.cel) + 1;
+      for (const k of ['u', 'v', 'u2', 'v2', 'giro', 'div', 'p']) this[k] = new Float32Array(this.col * this.lin);
+      this.ativo = false;
+    },
+    // Leitura suave entre as quatro células vizinhas (gx, gy em células)
+    ler(campo, gx, gy) {
+      const c = this.col, l = this.lin;
+      gx = Math.max(0, Math.min(c - 1.001, gx)); gy = Math.max(0, Math.min(l - 1.001, gy));
+      const i = gx | 0, j = gy | 0, a = gx - i, b = gy - j, k = j * c + i;
+      return (campo[k] * (1 - a) + campo[k + 1] * a) * (1 - b) + (campo[k + c] * (1 - a) + campo[k + c + 1] * a) * b;
+    },
+    empurrar(dt, vx, vy) {
+      const R = CONFIG.raioMouse * A, c = this.cel, taxa = 1 - Math.exp(-dt * 7);
+      const x0 = Math.min(mouse.x, mouse.ax) - 2.5 * R, x1 = Math.max(mouse.x, mouse.ax) + 2.5 * R;
+      const y0 = Math.min(mouse.y, mouse.ay) - 2.5 * R, y1 = Math.max(mouse.y, mouse.ay) + 2.5 * R;
+      for (let j = Math.max(0, Math.floor(y0 / c)); j < Math.min(this.lin, y1 / c); j++)
+        for (let i = Math.max(0, Math.floor(x0 / c)); i < Math.min(this.col, x1 / c); i++) {
+          const g = taxa * Math.exp(-((distCaminho((i + 0.5) * c, (j + 0.5) * c) / R) ** 2)), k = j * this.col + i;
+          this.u[k] += (vx - this.u[k]) * g; this.v[k] += (vy - this.v[k]) * g;
+        }
+      this.ativo = true;
+    },
+    passo(dt) {
+      if (!this.ativo) return;
+      const { col: C, lin: N, cel, giro, div, p } = this;
+      const dentro = f => { for (let j = 1; j < N - 1; j++) for (let i = 1, k = j * C + 1; i < C - 1; i++, k++) f(k, i, j); };
+      // 1. o ar carrega a si mesmo
+      const { u, v, u2, v2 } = this, q = dt / cel;
+      u2.fill(0); v2.fill(0);
+      dentro((k, i, j) => {
+        const gx = i - u[k] * q, gy = j - v[k] * q;
+        u2[k] = this.ler(u, gx, gy); v2[k] = this.ler(v, gx, gy);
+      });
+      this.u = u2; this.v = v2; this.u2 = u; this.v2 = v;
+      const U = this.u, V = this.v;
+      // 2. reforça os redemoinhos que a grade grossa apagaria
+      dentro(k => { giro[k] = (V[k + 1] - V[k - 1] - U[k + C] + U[k - C]) / 2; });
+      dentro(k => {
+        const gx = (Math.abs(giro[k + 1]) - Math.abs(giro[k - 1])) / 2, gy = (Math.abs(giro[k + C]) - Math.abs(giro[k - C])) / 2;
+        const m = CONFIG.redemoinho * giro[k] * dt / (Math.hypot(gx, gy) + 0.01);
+        U[k] += gy * m; V[k] -= gx * m;
+      });
+      // 3. o ar se mistura com o vizinho, o que evita giros instáveis
+      const mistura = Math.min(1, 1.5 * dt);
+      u.set(U); v.set(V);
+      dentro(k => {
+        U[k] += ((u[k - 1] + u[k + 1] + u[k - C] + u[k + C]) / 4 - u[k]) * mistura;
+        V[k] += ((v[k - 1] + v[k + 1] + v[k - C] + v[k + C]) / 4 - v[k]) * mistura;
+      });
+      // 4. pressão: o ar não some nem se acumula, então dá a volta e forma círculos
+      dentro(k => { div[k] = (U[k + 1] - U[k - 1] + V[k + C] - V[k - C]) / 2; });
+      p.fill(0);
+      for (let n = 0; n < 14; n++) dentro(k => { p[k] = (p[k - 1] + p[k + 1] + p[k - C] + p[k + C] - div[k]) / 4; });
+      const perda = Math.exp(-dt / CONFIG.calmaria);
+      let maior = 0;
+      dentro(k => {
+        U[k] = (U[k] - (p[k + 1] - p[k - 1]) / 2) * perda; V[k] = (V[k] - (p[k + C] - p[k - C]) / 2) * perda;
+        maior = Math.max(maior, Math.abs(U[k]) + Math.abs(V[k]));
+      });
+      if (maior < 1) { U.fill(0); V.fill(0); this.ativo = false; }
+    }
+  };
+
+  // ---------- Superfícies onde a neve pousa (coordenadas do documento) ----------
+  function novoTrecho(x0, topos, max) {
+    const n = topos.length, teto = new Float32Array(n), f = sorteio(0, 100);
+    const limite = Math.min(max, 1.5 + n * 0.28), borda = Math.min(n / 2, limite * 1.3);
+    for (let i = 0; i < n; i++) {
+      const d = Math.min(i + 0.5, n - i - 0.5);
+      const ombro = d < borda ? Math.sqrt(1 - (1 - d / borda) ** 2) : 1;   // cantos arredondados
+      const onda = 0.68 + 0.2 * Math.sin((i + f) * 0.045) + 0.12 * Math.sin((i + f) * 0.13 + f);
+      teto[i] = limite * ombro * onda;
+    }
+    trechos.push({ x0, topos, teto, h: new Float32Array(n) });
+  }
+
+  function medirCaixa(el) {
+    const r = el.getBoundingClientRect(), raio = parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0;
+    const n = Math.floor(r.width - raio);
+    if (n > 4) novoTrecho(r.left + scrollX + raio / 2, new Float32Array(n).fill(r.top + scrollY + 1), CONFIG.alturaCaixa);
+  }
+
+  // Redesenha cada linha fora da tela e procura o primeiro pixel de cada coluna
+  function medirTexto(el) {
+    const est = getComputedStyle(el), linhas = new Map(), faixa = document.createRange();
+    const andar = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (andar.nextNode()) {
+      const no = andar.currentNode;
+      for (let i = 0; i < no.length; i++) {
+        if (!no.data[i].trim()) continue;
+        faixa.setStart(no, i); faixa.setEnd(no, i + 1);
+        const r = faixa.getBoundingClientRect(), k = Math.round(r.top);
+        if (!r.width) continue;
+        if (!linhas.has(k)) linhas.set(k, []);
+        linhas.get(k).push({ c: no.data[i], r });
+      }
+    }
+    for (const letras of linhas.values()) {
+      const esq = Math.floor(letras[0].r.left) - 4, topo = Math.floor(letras[0].r.top);
+      const larg = Math.ceil(letras.at(-1).r.right) - esq + 4, alt = Math.ceil(letras[0].r.height) + 4;
+      const t = document.createElement('canvas'); t.width = larg; t.height = alt;
+      const g = t.getContext('2d', { willReadFrequently: true });
+      g.font = `${est.fontStyle} ${est.fontWeight} ${est.fontSize} ${est.fontFamily}`;
+      const base = g.measureText('H').fontBoundingBoxAscent;
+      for (const { c, r } of letras) g.fillText(c, r.left - esq, r.top - topo + base);
+      const px = g.getImageData(0, 0, larg, alt).data;
+      let ini = -1, topos = [];
+      const fechar = () => {
+        if (topos.length >= 5) novoTrecho(ini + esq + scrollX, Float32Array.from(topos), CONFIG.alturaTexto);
+        ini = -1; topos = [];
+      };
+      for (let x = 0; x < larg; x++) {
+        let y = 0;
+        while (y < alt && px[(y * larg + x) * 4 + 3] < 128) y++;
+        if (y === alt) { fechar(); continue; }
+        const doc = y + topo + scrollY;
+        if (topos.length && Math.abs(doc - topos.at(-1)) > 1) fechar();    // degrau: a neve escorrega
+        if (ini < 0) ini = x;
+        topos.push(doc);
+      }
+      fechar();
+    }
+  }
+
+  // "nivel" (0 a 1) preserva o acúmulo quando a janela muda de tamanho
+  function medirSuperficies(nivel) {
+    trechos = [];
+    document.querySelectorAll('[data-neve]').forEach(el =>
+      el.dataset.neve === 'texto' ? medirTexto(el) : medirCaixa(el));
+    if (nivel) for (const t of trechos) t.teto.forEach((v, i) => { t.h[i] = v * nivel; });
+  }
+  function nivelAtual() {
+    let h = 0, total = 0;
+    for (const t of trechos) for (let i = 0; i < t.h.length; i++) { h += t.h[i]; total += t.teto[i]; }
+    return total ? h / total : 0;
+  }
+
+  // ---------- Mouse ----------
+  addEventListener('pointermove', e => {
+    if (!mouse.ativo) { mouse.ax = e.clientX; mouse.ay = e.clientY; mouse.ativo = true; }
+    mouse.x = e.clientX; mouse.y = e.clientY;
+  }, { passive: true });
+  const soltarMouse = () => { mouse.ativo = false; };
+  document.documentElement.addEventListener('pointerleave', soltarMouse);
+  addEventListener('pointercancel', soltarMouse);
+  addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') soltarMouse(); });
+
+  // Distância até o caminho feito pelo mouse neste quadro (não falha em movimentos rápidos)
+  function distCaminho(x, y) {
+    const dx = mouse.x - mouse.ax, dy = mouse.y - mouse.ay, q = dx * dx + dy * dy;
+    const k = q ? Math.max(0, Math.min(1, ((x - mouse.ax) * dx + (y - mouse.ay) * dy) / q)) : 1;
+    return Math.hypot(x - mouse.ax - dx * k, y - mouse.ay - dy * k);
+  }
+
+  // Área de neve que um floco vale: a mesma ao pousar e ao ser espalhado
+  const volume = n => 1.2 * Math.PI * CAMADAS[n].r ** 2;
+
+  // Varre a neve por onde o mouse passa; o volume retirado vira flocos lançados
+  function espalhar(vx, vy) {
+    const R = CONFIG.raioEspalhar, dx = mouse.x - mouse.ax, dy = mouse.y - mouse.ay;
+    const n = Math.min(300, Math.ceil(Math.hypot(dx, dy) / (R / 3)));
+    const limite = 0.8 * A, forca = Math.min(limite, Math.hypot(vx, vy) * CONFIG.lancamento);
+    // Empurrar para baixo não atravessa a superfície: a neve sai sempre um pouco para cima
+    const rumo = Math.atan2(Math.min(0, vy * CONFIG.lancamento) - 0.1 * A, vx * CONFIG.lancamento);
+    for (const t of trechos) {
+      let sobra = 0;
+      for (let q = 1; q <= n; q++) {
+        const mx = mouse.ax + dx * q / n + scrollX - t.x0, my = mouse.ay + dy * q / n + scrollY;
+        for (let i = Math.max(0, Math.ceil(mx - R)); i < Math.min(t.h.length, mx + R); i++) {
+          const meia = Math.sqrt(Math.max(0, R * R - (i - mx) ** 2));
+          if (t.h[i] <= 0 || my - meia > t.topos[i]) continue;
+          const fica = Math.max(0, Math.min(t.h[i], t.topos[i] - my - meia));  // só resta o que está abaixo da vassoura
+          sobra += t.h[i] - fica; t.h[i] = fica;
+          while (sobra > 0) {
+            const c = Math.random() < 0.7 ? 2 : 3, val = volume(c);
+            if (sobra < Math.random() * val && sobra < val) break;
+            sobra -= val;
+            if (soltos.length >= 500) continue;
+            const f = novoFloco(my - scrollY, c), v = Math.max(forca, 0.1 * A) * sorteio(0.4, 1.5), ang = rumo + sorteio(-0.65, 0.65);
+            f.x = t.x0 + i - scrollX + sorteio(-4, 4); f.y = t.topos[i] - scrollY - sorteio(1, 5);
+            f.vx = Math.cos(ang) * v; f.vy = Math.sin(ang) * v; f.idade = 0;
+            soltos.push(f);
+          }
+        }
+      }
+    }
+  }
+
+  // ---------- Física ----------
+  // Devolve true quando o floco saiu da tela ou pousou
+  function mover(f, dt, tempo) {
+    const c = CAMADAS[f.n], antes = f.y + scrollY;
+    f.idade += dt;
+    // Recém-lançado: ignora o ar; volta a senti-lo aos poucos
+    const sente = c.ar * CONFIG.forcaMouse * Math.min(1, Math.max(0, f.idade - CONFIG.tempoLancamento));
+    let ax = 0, ay = 0;
+    if (ar.ativo && sente > 0) {
+      const gx = f.x / ar.cel - 0.5, gy = f.y / ar.cel - 0.5;
+      ax = ar.ler(ar.u, gx, gy) * sente; ay = ar.ler(ar.v, gx, gy) * sente;
+    }
+    // Sem aceleração de queda: a velocidade só se ajusta, com atraso, à do ar em volta
+    const k = 1 - Math.exp(-dt / RESPOSTA);
+    f.vx += (CONFIG.vento + CONFIG.balanco * Math.sin(tempo * f.giro + f.fase) + ax - f.vx) * k;
+    f.vy += (f.queda + ay - f.vy) * k;
+    f.x += f.vx * dt; f.y += f.vy * dt;
+    if (f.x > L + 12) f.x = -12; else if (f.x < -12) f.x = L + 12;
+    if (f.y > A + 12 || f.y < -0.3 * A) return true;
+    if (!c.pousa || f.vy <= 0) return false;
+
+    const X = f.x + scrollX, Y = f.y + scrollY;
+    for (const t of trechos) {
+      const m = Math.floor(X - t.x0);
+      if (m < 0 || m >= t.h.length) continue;
+      const s = t.topos[m] - t.h[m];
+      if (antes >= s || Y < s) continue;
+      if (Math.random() < 0.5) return false;                               // metade passa na frente e segue caindo
+      const larg = c.r * 2, alt = volume(f.n) * CONFIG.acumulo / (larg * 2.507), viz = Math.ceil(larg * 3);
+      for (let j = Math.max(0, m - viz); j <= Math.min(t.h.length - 1, m + viz); j++)
+        t.h[j] = Math.min(t.teto[j], t.h[j] + alt * Math.exp(-((j - m) ** 2) / (2 * larg * larg)));
+      return true;
+    }
+    return false;
+  }
+
+  function passo(dt, tempo) {
+    const dx = mouse.x - mouse.ax, dy = mouse.y - mouse.ay;
+    if (mouse.ativo && dt > 0 && (dx || dy)) {
+      // Limita saltos do cursor, que virariam uma rajada irreal
+      const teto = 2 * A, f = Math.min(1, teto * dt / Math.hypot(dx, dy)) / dt;
+      ar.empurrar(dt, dx * f, dy * f);
+      espalhar(dx * f, dy * f);
+    }
+    mouse.ax = mouse.x; mouse.ay = mouse.y;
+    ar.passo(dt);
+
+    for (let i = 0; i < flocos.length; i++) if (mover(flocos[i], dt, tempo)) flocos[i] = novoFloco(-12, flocos[i].n);
+    for (let i = soltos.length - 1; i >= 0; i--)
+      if (mover(soltos[i], dt, tempo)) { soltos[i] = soltos.at(-1); soltos.pop(); }
+
+    // A neve pousada se acomoda: montinhos escorrem para os vizinhos
+    const k = Math.min(0.25, dt * 4);
+    for (const { h, teto } of trechos) {
+      let ant = h[0];
+      for (let i = 0; i < h.length; i++) {
+        const eu = h[i], prox = i + 1 < h.length ? h[i + 1] : eu;
+        h[i] = Math.min(teto[i], eu + k * (ant + prox - 2 * eu)); ant = eu;
+      }
+    }
+  }
+
+  // ---------- Desenho ----------
+  function desenharFlocos() {
+    gNeve.clearRect(0, 0, L, A);
+    for (const lista of [flocos, soltos]) for (const f of lista) {
+      const { img, m } = CAMADAS[f.n];
+      gNeve.drawImage(img, f.x - m, f.y - m, m * 2, m * 2);
+    }
+  }
+  function desenharBanco() {
+    gBanco.clearRect(0, 0, L, A);
+    for (const t of trechos) {
+      const n = t.h.length, x = t.x0 - scrollX, y = t.topos[0] - scrollY;
+      if (y < -60 || y > A + 60) continue;
+      let min = Infinity, max = -Infinity;
+      gBanco.beginPath();
+      gBanco.moveTo(x, t.topos[0] - scrollY);
+      for (let i = 0; i < n; i++) {
+        const s = t.topos[i] - t.h[i] - scrollY;
+        if (s < min) min = s;
+        if (t.topos[i] - scrollY > max) max = t.topos[i] - scrollY;
+        gBanco.lineTo(x + i + 0.5, s);
+      }
+      for (let i = n - 1; i >= 0; i--) gBanco.lineTo(x + i + 0.5, t.topos[i] - scrollY + Math.min(1, t.h[i]) + t.h[i] * 0.3);
+      gBanco.closePath();
+      const d = gBanco.createLinearGradient(0, min, 0, max + 3);
+      d.addColorStop(0, '#ffffff'); d.addColorStop(0.5, '#e6edfb'); d.addColorStop(1, '#9fb2d8');
+      gBanco.fillStyle = d;
+      gBanco.fill();
+    }
+  }
+  function desenharBrilho(tempo) {
+    const w = cBrilho.width, h = cBrilho.height;
+    gBrilho.clearRect(0, 0, w, h);
+    if (!CONFIG.brilho) return;
+    for (const [px, py, r, cor, vel] of [[.35, .2, .75, '70,105,140', .05], [.75, .1, .6, '80,75,115', .037], [.1, .5, .5, '45,75,120', .06]]) {
+      const x = w * (px + 0.12 * Math.sin(tempo * vel * 6)), y = h * (py + 0.06 * Math.cos(tempo * vel * 5)), R = Math.max(w, h) * r;
+      const d = gBrilho.createRadialGradient(x, y, 0, x, y, R);
+      d.addColorStop(0, `rgba(${cor},.42)`); d.addColorStop(1, `rgba(${cor},0)`);
+      gBrilho.fillStyle = d; gBrilho.fillRect(0, 0, w, h);
+    }
+  }
+
+  // ---------- Ciclo ----------
+  function ajustar() {
+    L = document.documentElement.clientWidth; A = innerHeight; dpr = Math.min(devicePixelRatio || 1, 2);
+    for (const c of [cNeve, cBanco]) {
+      c.width = L * dpr; c.height = A * dpr; c.style.width = L + 'px';
+      c.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    cBrilho.width = Math.ceil(L / 8); cBrilho.height = Math.ceil(A / 8);   // resolução baixa: já é borrado
+    criarImagens(); ar.montar(); soltos = [];
+    flocos = Array.from({ length: Math.round(L * A * CONFIG.densidade) }, () => novoFloco(sorteio(0, A)));
+    medirSuperficies(parado ? 1 : nivelAtual());
+    desenharTudo(0);
+  }
+  function desenharTudo(tempo) { desenharBrilho(tempo); desenharFlocos(); desenharBanco(); }
+
+  let ultimo = 0;
+  function quadro(ms) {
+    const dt = Math.min((ms - ultimo) / 1000, 0.05); ultimo = ms;
+    passo(dt, ms / 1000); desenharTudo(ms / 1000);
+    requestAnimationFrame(quadro);
+  }
+  let espera;
+  addEventListener('resize', () => { clearTimeout(espera); espera = setTimeout(ajustar, 150); });
+  document.fonts.ready.then(() => {
+    ajustar();
+    if (parado) addEventListener('scroll', desenharBanco, { passive: true });
+    else requestAnimationFrame(ms => { ultimo = ms; quadro(ms); });
+  });
+})();
+</script>
+</body>
+</html>
